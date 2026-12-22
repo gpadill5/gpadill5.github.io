@@ -50,6 +50,9 @@
     // a music video instead of a cover: its frames are the picture, kept in time with the song
     { title: 'ERASE YOUR SOCIAL - lucy bedroque', audio: 'tracks/erase-your-social.m4a', video: 'tracks/erase-your-social.mp4' },
     { title: '水槽 × r-906 - ハルシネイション', audio: 'tracks/hallucination.m4a', video: 'tracks/hallucination.mp4' },
+    // a picture made as it plays: a slowly shifting sky, with physics equations appearing
+    // and dissolving in white in front of it (see drawPhysics)
+    { title: 'Physics - cosmosy', audio: 'tracks/physics.mp3', scene: 'physics' },
   ];
 
   // symbol size: as small as 4px, but big screens get slightly larger symbols so the
@@ -63,12 +66,17 @@
   const CORNER = 28;           // corner radius of the title's path: wide enough that letters
                                // turning the corner don't crowd into each other
   const RAMP = ' .:-=+*#%@';
+  // a fine dither (see sceneOn): evenly spread along every row and every column -- unlike a
+  // repeating tile, whose rows average differently and show as light and dark stripes
+  const dither = (c, r) => { const v = 0.7548776662 * c + 0.5698402910 * r; return v - Math.floor(v); };
   // Where the picture has an edge inside a symbol's cell, the symbol is picked for its shape
   // as well as its darkness (a diagonal edge gets / or \, a vertical one |, ...): each cell
   // is looked at as 2 x 3 parts, and each symbol's ink in those parts is measured once.
   const SHAPES = "/\\|_-~^v<>()[]'\",.:;!=+";
   const CANDIDATES = SHAPES + RAMP;          // (a ramp symbol winning means: no special shape)
   const EDGE = 0.4;            // how uneven a cell must be (as a share of the darkest symbol's ink)
+  const SCENE_POOL = ".':;!ilvcoxsaek%&8B@";   // (no * or #: tiny, they read as dashes too)
+  let SCENE_RAMP = RAMP;
   let SIG = null, RAMP_COV = null;           // each candidate's ink in the 6 parts; each ramp symbol's ink
   let shapes = new Uint8Array(0);            // per cell: 0, or 1 + which SHAPES symbol
   function glyphInk() {
@@ -89,6 +97,18 @@
     SIG = new Float32Array(CANDIDATES.length * 6);
     [...CANDIDATES].forEach((sym, k) => SIG.set(ink(sym), k * 6));
     RAMP_COV = Float32Array.from([...RAMP], sym => ink(sym).reduce((a, b) => a + b) / 6);
+    // the drawn scene's symbols: as dark as the usual ones, but none that are flat strokes
+    // (- = + _ ~): in a smooth sky those line up row after row into white streaks
+    // (each step the closest match among those darker than the step before)
+    const pool = [...SCENE_POOL].map(sym => [sym, ink(sym).reduce((a, b) => a + b) / 6]).sort((p, q) => p[1] - q[1]);
+    let sr = ' ', from = 0;
+    for (let j = 1; j < RAMP.length; j++) {
+      let bi = from;
+      for (let q = from; q <= pool.length - (RAMP.length - j); q++)
+        if (Math.abs(pool[q][1] - RAMP_COV[j]) < Math.abs(pool[bi][1] - RAMP_COV[j])) bi = q;
+      sr += pool[bi][0]; from = bi + 1;
+    }
+    SCENE_RAMP = sr;
   }
   glyphInk();
 
@@ -119,11 +139,13 @@
     v.muted = true; v.playsInline = true; v.preload = 'none'; v.dataset.src = src;
     return v;
   };
-  const images = TRACKS.map(t => t.video ? loadVideo(t.video) : load(t.image));
+  const images = TRACKS.map(t => t.video ? loadVideo(t.video) : t.scene ? document.createElement('canvas') : load(t.image));
   const accents = TRACKS.map(t => load(t.accent));
   const isVideo = im => im instanceof HTMLVideoElement;
-  const dims = im => isVideo(im) ? [im.videoWidth, im.videoHeight] : [im.naturalWidth, im.naturalHeight];
-  const ready = im => im && (isVideo(im) ? im.readyState >= 2 && im.videoWidth : im.complete && im.naturalWidth);
+  const isScene = im => im instanceof HTMLCanvasElement;
+  const moving = i => !!(TRACKS[i].video || TRACKS[i].scene);   // a picture that changes as the song plays
+  const dims = im => isVideo(im) ? [im.videoWidth, im.videoHeight] : isScene(im) ? [im.width, im.height] : [im.naturalWidth, im.naturalHeight];
+  const ready = im => im && (isVideo(im) ? im.readyState >= 2 && im.videoWidth : isScene(im) ? im.width > 0 : im.complete && im.naturalWidth);
   function showVideo(i) {
     const v = images[i];
     if (!isVideo(v) || v.src) return;
@@ -159,6 +181,7 @@
   const place = (ctx, w, h, im) => ctx.drawImage(im, ...fit(w, h, im));
 
   const PIC_FILTER = 'saturate(1.9) brightness(0.8) contrast(1.3)';   // the picture's colours, deepened
+  const SCENE_FILTER = 'saturate(1.6) brightness(0.68) contrast(1.4)';   // ... a drawn scene's, less
   const CHROMA_INK = 0.55;     // how much strong colour adds density
   const DETAIL = 3.2;           // how strongly local contrast is boosted (1 = none)
   const VIDEO_DETAIL = 1.8;     // ... for music videos
@@ -167,6 +190,20 @@
   const VIDEO_MAX_GAIN = 3.5;   // the most a video frame's brightness range is stretched (auto levels)
   const VIDEO_CURVE = 1;        // overall contrast (S-curve) for music videos, 0..1
   const VIDEO_KEEP = 0.65;      // time averaging: how much of the previous frames each new one keeps
+  // how each kind of picture is turned into symbols: covers get their contrast boosted, videos
+  // less so, and a drawn scene (Physics) not at all -- it is already soft and clean, and boosting
+  // it turns its gentle light patches into hard-edged white blotches
+  function lumSettings(i) {
+    const t = TRACKS[i];
+    // A drawn scene: its whole sky is the same dense symbol, and the sky's gradient is carried
+    // by the symbols' colour alone -- shading it in symbol density instead shows up as bands of
+    // different symbol textures. Only the white equations make symbols lighter (and blank), so
+    // a knee sends everything as dark as the sky to 0 and only near-white to 1. Shaped symbols
+    // only at sharp edges (the equations').
+    if (t.scene) return { detail: 1, chromaInk: 0, core: VIDEO_CORE, maxGain: 1, curve: 0, k0: 0.6, k1: 0.95, keep: 0.5, edge: 0.75 };
+    if (t.video) return { detail: VIDEO_DETAIL, chromaInk: CHROMA_INK, core: VIDEO_CORE, maxGain: VIDEO_MAX_GAIN, curve: VIDEO_CURVE, keep: VIDEO_KEEP, edge: EDGE };
+    return { detail: DETAIL, chromaInk: CHROMA_INK, core: CORE, maxGain: 0, curve: 0, keep: 0, edge: EDGE };
+  }
   // separable box blur of a cols x rows array, as a sliding window: a running sum gains
   // the value entering the window and loses the one leaving, so each cell costs the same
   // whatever the radius (buffers are reused between calls)
@@ -214,7 +251,7 @@
 
   // each symbol's brightness (0..1) from the picture at one pixel per symbol (RGBA)
   // (prev, for video: the last frames' brightness, blended in to calm the grain; updated here)
-  function computeLum(px, out, cols, rows, detail, chromaInk, core, prev, keep, maxGain, curve) {
+  function computeLum(px, out, cols, rows, detail, chromaInk, core, prev, keep, maxGain, curve, hiP, k0, k1) {
     const n = cols * rows;
     for (let i = 0, q = 0; i < n; i++, q += 4) {
       const R = px[q], G = px[q + 1], B = px[q + 2];
@@ -242,7 +279,7 @@
     // symbols, so a dark photo doesn't become one solid block (bright ones barely change)
     // (for video, a dim, flat shot can only be stretched so far: past that it's mostly
     // camera noise being stretched, so the scene stays dim and dense instead)
-    const [lo, hi] = percentiles(out, 0.02, 0.98);
+    const [lo, hi] = percentiles(out, 0.02, hiP || 0.98);
     let gain = 1;
     if (hi - lo > 0.05) {
       const k = gain = Math.min(1 / (hi - lo), maxGain || Infinity);
@@ -261,6 +298,8 @@
       v = v < 0 ? 0 : v > 1 ? 1 : v;
       // overall contrast: an S-curve that darkens darks and lightens lights (curve 0..1)
       out[i] = curve ? v + curve * (v * v * (3 - 2 * v) - v) : v;
+      // (a knee: everything darker than k0 becomes 0 and brighter than k1 becomes 1)
+      if (k1 > k0) { let u = (out[i] - k0) / (k1 - k0); u = u <= 0 ? 0 : u >= 1 ? 1 : u; out[i] = u * u * (3 - 2 * u); }
     }
     return gain * Math.min(detail, 2);   // (roughly how much a small difference was magnified)
   }
@@ -336,7 +375,7 @@
           }
           px[o + 3] = 255;
         }
-        const gain = computeLum(px, out, d.cols, d.rows, d.detail, d.chromaInk, d.core, fresh ? null : prev, d.keep, d.maxGain, d.curve);
+        const gain = computeLum(px, out, d.cols, d.rows, d.detail, d.chromaInk, d.core, fresh ? null : prev, d.keep, d.maxGain, d.curve, d.hiP, d.k0, d.k1);
         const shp = new Uint8Array(out.length);
         computeShapes(sub, out, d.cols, d.rows, gain, d.chromaInk, d.sig, d.rampCov, d.nShapes, d.edge, shp);
         if (fresh) {   // (start the average from this frame's own brightness)
@@ -363,18 +402,19 @@
     if (lumBusy) return;
     pg.setTransform(1, 0, 0, 1, 0, 0);
     pg.clearRect(0, 0, picLayer.width, picLayer.height);
-    pg.filter = PIC_FILTER;
+    pg.filter = TRACKS[current].scene ? SCENE_FILTER : PIC_FILTER;
     place(pg, picLayer.width, picLayer.height, v);
     pg.filter = 'none';
     const sub = sampleSub(v);
     lumBusy = true;
     lumWorker.postMessage({ job: lumJob, sub: sub.buffer, cols, rows, sig: SIG, rampCov: RAMP_COV, nShapes: SHAPES.length,
-                            edge: EDGE * RAMP_COV[RAMP_COV.length - 1], detail: VIDEO_DETAIL, chromaInk: CHROMA_INK, core: VIDEO_CORE, keep: VIDEO_KEEP, maxGain: VIDEO_MAX_GAIN, curve: VIDEO_CURVE }, [sub.buffer]);
+                            ...lumSettings(current), edge: lumSettings(current).edge * RAMP_COV[RAMP_COV.length - 1] }, [sub.buffer]);
   }
 
   function paintPicture() {
     lumJob++;
     const im = images[current];
+    if (isScene(im) && W) drawPhysics(im, media.currentTime || 0);
     pg.setTransform(1, 0, 0, 1, 0, 0);
     pg.clearRect(0, 0, picLayer.width, picLayer.height);
     if (lum.length !== cols * rows) lum = new Float32Array(cols * rows);
@@ -405,7 +445,7 @@
     }
 
     // slightly deeper colours so pale areas still read against white
-    pg.filter = PIC_FILTER;
+    pg.filter = TRACKS[current].scene ? SCENE_FILTER : PIC_FILTER;
     place(pg, picLayer.width, picLayer.height, im);
     pg.filter = 'none';
     // brightness per cell: draw the picture at one pixel per character, in screen space
@@ -414,11 +454,11 @@
     lg.setTransform(cols / W, 0, 0, rows / H, 0, 0);
     place(lg, W, H, im);
     const px = lg.getImageData(0, 0, cols, rows).data;
-    // (gentler on video: live footage is full of fine noise that the boost turns into speckle)
-    const vid = !!TRACKS[current].video;
-    const gain = computeLum(px, lum, cols, rows, vid ? VIDEO_DETAIL : DETAIL, CHROMA_INK, vid ? VIDEO_CORE : CORE, null, 0, vid ? VIDEO_MAX_GAIN : 0, vid ? VIDEO_CURVE : 0);
+    // (gentler on video: live footage is full of fine noise that the boost turns into speckle; see lumSettings)
+    const ls = lumSettings(current);
+    const gain = computeLum(px, lum, cols, rows, ls.detail, ls.chromaInk, ls.core, null, 0, ls.maxGain, ls.curve, ls.hiP, ls.k0, ls.k1);
     if (shapes.length !== cols * rows) shapes = new Uint8Array(cols * rows);
-    computeShapes(sampleSub(im), lum, cols, rows, gain, CHROMA_INK, SIG, RAMP_COV, SHAPES.length, EDGE * RAMP_COV[RAMP_COV.length - 1], shapes);
+    computeShapes(sampleSub(im), lum, cols, rows, gain, ls.chromaInk, SIG, RAMP_COV, SHAPES.length, ls.edge * RAMP_COV[RAMP_COV.length - 1], shapes);
 
     // a song with a sheet also needs the picture's colour per cell, so the colours can move
     // with the sheet; and how far each may brighten in its light before it pales toward white
@@ -582,14 +622,14 @@
     paintPicture();
     layoutSign();
   }
-  // Beats for songs with jumpAt: found once, ahead of time, from the song's bass
+  // Beats for songs with jumpAt (and drawn scenes): found once, ahead of time, from the song's bass
   // (below 150 Hz) -- each kick is a sharp jump in bass energy, clearly above its
   // surroundings. Strength is 0..1.
   const beats = {};               // track index -> { t: [...], s: [...] }
   let beatIdx = 0, lastCT = -1;
   let waveIn = 0;                 // how far the sheet has built in, 0..1
   async function findBeats(i) {
-    if (TRACKS[i].jumpAt == null || beats[i]) return;
+    if ((TRACKS[i].jumpAt == null && !TRACKS[i].scene) || beats[i]) return;
     beats[i] = { t: new Float32Array(0), s: new Float32Array(0) };
     try {
       const buf = await (await fetch(TRACKS[i].audio)).arrayBuffer();
@@ -860,6 +900,10 @@
   function syncVideo(t) {
     images.forEach((v, i) => { if (isVideo(v) && i !== current && !v.paused) v.pause(); });
     const v = images[current];
+    if (isScene(v)) {
+      if (t - lastVideoPaint > 1 / 15) { lastVideoPaint = t; drawPhysics(v, media.currentTime || 0); refreshVideo(); }
+      return;
+    }
     if (!isVideo(v) || !v.src) return;
     if (media.paused) { if (!v.paused) v.pause(); }
     else {
@@ -867,6 +911,147 @@
       if (v.paused) v.play().catch(() => {});
     }
     if (ready(v) && t - lastVideoPaint > 1 / 15) { lastVideoPaint = t; refreshVideo(); }
+  }
+
+  // ---- Physics: the picture is drawn here, from the song's own clock (so pausing freezes it,
+  // and going back replays the same equations in the same places) ----
+  // the sky: colours from the cover (its blues, pale glass, teal and ruby gems)
+  // (no pale tones: the white is kept for the equations)
+  const SKY = ['#040d22', '#0b2c62', '#1858ad', '#2a84d4', '#3897e0', '#1a90b8', '#6a1f48'];
+  const SKY_ALT = ['#0d0f3a', '#1a4b9c', '#1fa6c4'];   // what the wash's ends and middle drift toward
+  const mixHex = (h1, h2, f) => {
+    const c = (h, i) => parseInt(h.slice(1 + 2 * i, 3 + 2 * i), 16);
+    return 'rgb(' + [0, 1, 2].map(i => Math.round(c(h1, i) + (c(h2, i) - c(h1, i)) * f)).join(',') + ')';
+  };
+  const EQUATIONS = [
+    'E = mc^2', 'F = ma', 'iħ ∂ψ/∂t = Ĥψ', 'e^{iπ} + 1 = 0', 'S = k_B ln Ω', 'ΔxΔp ≥ ħ/2',
+    'F = G m_1m_2 / r^2', 'PV = nRT', 'E = hν', 'G_{μν} + Λg_{μν} = 8πG T_{μν}', '∇ · E = ρ/ε_0',
+    '∇ × B = μ_0 J + μ_0ε_0 ∂E/∂t', 'λ = h/p', 'T = 2π √(L/g)', 'F = −kx', 'KE = ½mv^2',
+    'L = T − V', 'dS ≥ 0', 'a = v^2/r', 'τ = r × F', 'γ = 1/√(1 − v^2/c^2)', 'r_s = 2GM/c^2',
+    'ẍ + ω^2x = 0', 'Z = Σ e^{−βE}', '∮ B · dA = 0', 'p = ħk', 'c = 1/√(μ_0ε_0)',
+    'E_n = −13.6 eV / n^2', 'ds^2 = −c^2dt^2 + dx^2', 'v = fλ', 'P = σT^4', '⟨ψ|ψ⟩ = 1',
+  ];
+  const EQ_EVERY = 1.7;          // a new equation this often (s), until the song's beats are found ...
+  const EQ_LIFE = 7;             // ... each on screen this long: in, stay, dissolve
+  // when the equations appear: on the song's beats, but not crowding -- a strong beat at least
+  // EQ_GAP after the last one, or any beat once it has been quiet a while
+  const EQ_GAP = 1.3, EQ_QUIET = 3;
+  let eqTimes = null, eqTimesFor = null;
+  function eqSchedule() {
+    const b = beats[current];
+    if (eqTimesFor === b) return eqTimes;
+    eqTimesFor = b; eqPlaced = new Map();
+    if (!b || !b.t.length) return (eqTimes = null);
+    const out = [];
+    let last = -1e9;
+    for (let j = 0; j < b.t.length; j++) {
+      const gap = b.t[j] - last;
+      if ((gap >= EQ_GAP && b.s[j] >= 0.45) || gap >= EQ_QUIET) { out.push(b.t[j]); last = b.t[j]; }
+    }
+    return (eqTimes = out);
+  }
+  const eqStart = k => eqTimes ? eqTimes[k] : k * EQ_EVERY;
+  const EQ_FONT = 'italic 400 PXpx "Times New Roman", Times, serif';
+  const SCENE_RIPPLE = 0.22;     // how far the sky's symbols lighten as the ripple passes
+  const SCENE_SCALE = 0.6;       // the scene is drawn at this fraction of the screen's size
+  // a repeatable random number for (slot, which)
+  const hash = (k, j) => { let x = Math.sin(k * 127.1 + j * 311.7) * 43758.5453; return x - Math.floor(x); };
+  // an equation, laid out: runs of text, raised (^) or lowered (_) and smaller
+  function eqRuns(src) {
+    const runs = [];
+    for (let i = 0; i < src.length;) {
+      const c = src[i];
+      if ((c === '^' || c === '_') && i + 1 < src.length) {
+        let body;
+        if (src[i + 1] === '{') { const e = src.indexOf('}', i); body = src.slice(i + 2, e); i = e + 1; }
+        else { body = src[i + 1]; i += 2; }
+        runs.push({ t: body, k: c === '^' ? -0.38 : 0.22 });
+      } else { let j = i; while (j < src.length && src[j] !== '^' && src[j] !== '_') j++; runs.push({ t: src.slice(i, j), k: 0 }); i = j; }
+    }
+    return runs;
+  }
+  const eqLayouts = EQUATIONS.map(eqRuns);
+  function eqWidth(x, runs, px) {
+    let w = 0;
+    for (const r of runs) { x.font = EQ_FONT.replace('PX', r.k ? px * 0.62 : px); w += x.measureText(r.t).width; }
+    return w;
+  }
+  let eqPlaced = new Map(), eqPlacedFor = '';   // slot -> where its equation goes (per scene size)
+  function eqSlot(k, x, sw, sh) {
+    if (eqPlaced.has(k)) return eqPlaced.get(k);
+    // the equations still showing (the latest few): not one of those again, and not on top of them
+    const others = [];
+    for (let j = k - 1; j >= 0 && eqStart(k) - eqStart(j) < EQ_LIFE; j--) others.push(eqSlot(j, x, sw, sh));
+    let which = Math.floor(hash(k, 1) * EQUATIONS.length);
+    while (others.some(o => o.which === which)) which = (which + 7) % EQUATIONS.length;
+    const px = sh * (0.055 + 0.05 * hash(k, 2));
+    const w = eqWidth(x, eqLayouts[which], px), h = px * 1.4;
+    const m = sh * 0.07;
+    let best = null, bestHit = Infinity;
+    for (let tries = 0; tries < 24; tries++) {
+      const ex = m + hash(k, 10 + tries) * Math.max(1, sw - w - 2 * m);
+      const ey = m + h + hash(k, 50 + tries) * Math.max(1, sh - 2 * m - h);
+      let hit = 0;
+      for (const o of others) {
+        const ox = Math.max(0, Math.min(ex + w, o.x + o.w) - Math.max(ex, o.x));
+        const oy = Math.max(0, Math.min(ey, o.y) - Math.max(ey - h, o.y - o.h));
+        hit += ox * oy;
+      }
+      if (hit < bestHit) { bestHit = hit; best = { x: ex, y: ey, w, h, px, which }; if (hit === 0) break; }
+    }
+    eqPlaced.set(k, best);
+    return best;
+  }
+  function drawPhysics(cv, t) {
+    const sw = Math.max(2, Math.round(W * SCENE_SCALE)), sh = Math.max(2, Math.round(H * SCENE_SCALE));
+    if (cv.width !== sw || cv.height !== sh) { cv.width = sw; cv.height = sh; }
+    if (eqPlacedFor !== sw + 'x' + sh) { eqPlaced = new Map(); eqPlacedFor = sw + 'x' + sh; }
+    const x = cv.getContext('2d');
+    x.setTransform(1, 0, 0, 1, 0, 0);
+    x.globalAlpha = 1; x.filter = 'none';
+    // the sky: one broad wash from deep navy to bright azure (no round glows: cut into levels of
+    // symbol density, those turn into blotches). Its direction slowly turns, and each end slowly
+    // shifts colour -- navy toward indigo, azure toward teal -- with a faint ruby tint coming and
+    // going from one side.
+    const a = 0.9 + 0.7 * Math.sin(t * 0.045), r = Math.hypot(sw, sh) / 2;
+    const ca = Math.cos(a) * r, sa = Math.sin(a) * r;
+    const lin = x.createLinearGradient(sw / 2 - ca, sh / 2 - sa, sw / 2 + ca, sh / 2 + sa);
+    const wave = (w, ph) => 0.5 + 0.5 * Math.sin(t * w + ph);
+    lin.addColorStop(0, mixHex(SKY[0], SKY_ALT[0], wave(0.07, 0)));
+    lin.addColorStop(0.45, mixHex(SKY[2], SKY_ALT[1], wave(0.05, 2)));
+    lin.addColorStop(1, mixHex(SKY[4], SKY_ALT[2], wave(0.06, 4)));
+    x.fillStyle = lin; x.fillRect(0, 0, sw, sh);
+    const tint = x.createLinearGradient(sw / 2 + sa, sh / 2 - ca, sw / 2 - sa, sh / 2 + ca);
+    tint.addColorStop(0, SKY[6]); tint.addColorStop(0.6, SKY[6] + '00');
+    x.globalAlpha = 0.35 * wave(0.04, 1); x.fillStyle = tint; x.fillRect(0, 0, sw, sh);
+    x.globalAlpha = 1;
+    // the equations, in white: each fades in, stays, then dissolves (blurring, spreading and
+    // rising a little as it fades)
+    x.textBaseline = 'alphabetic'; x.fillStyle = '#fff';
+    eqSchedule();
+    // the equations that have appeared and not yet dissolved
+    let k1;
+    if (eqTimes) { let lo = 0, hi = eqTimes.length; while (lo < hi) { const m = (lo + hi) >> 1; if (eqTimes[m] <= t) lo = m + 1; else hi = m; } k1 = lo - 1; }
+    else k1 = Math.floor(t / EQ_EVERY);
+    for (let k = k1; k >= 0 && t - eqStart(k) <= EQ_LIFE; k--) {
+      const age = t - eqStart(k);
+      const e = eqSlot(k, x, sw, sh);
+      // (in quickly, on the beat)
+      const fin = Math.min(1, age / 0.35), fout = Math.max(0, (age - (EQ_LIFE - 2.6)) / 2.6);
+      const alpha = fin * fin * (3 - 2 * fin) * (1 - fout);
+      if (alpha <= 0.01) continue;
+      x.globalAlpha = alpha;
+      x.filter = fout > 0 ? `blur(${(fout * e.px * 0.18).toFixed(1)}px)` : 'none';
+      const lift = fout * e.px * 0.5, spread = 1 + fout * 0.12;
+      let cx = e.x + e.w / 2 - e.w * spread / 2;
+      for (const run of eqLayouts[e.which]) {
+        const px = run.k ? e.px * 0.62 : e.px;
+        x.font = EQ_FONT.replace('PX', px);
+        x.fillText(run.t, cx, e.y - lift + run.k * e.px);
+        cx += x.measureText(run.t).width * spread;
+      }
+    }
+    x.globalAlpha = 1; x.filter = 'none';
   }
 
   function frame(ms) {
@@ -915,7 +1100,10 @@
     const pondLive = pond.map(d => ({ x: d.x, y: d.y, R: 10 * (t - d.t0), env: d.a * Math.exp(-(t - d.t0) * 0.8) }));
     const srcs = [0, 1].map(k => [14 * Math.sin(0.13 * t + k * 3.1), 8 * Math.cos(0.09 * t + k * 2.3)]);
     const A = 1.6 + 1.4 * bassS;
-    const shimmer = 0.05 + 0.06 * levelS;      // gentle movement, a bit livelier when loud
+    // (a drawn scene's smooth sky instead gets a fine, still dither, so its gradient blends
+    // evenly between symbols rather than stepping in wobbly bands)
+    const sceneOn = !!TRACKS[current].scene;
+    const shimmer = sceneOn ? 0 : 0.05 + 0.06 * levelS;      // gentle movement, a bit livelier when loud
     // the sheet, for songs that have one: from jumpAt on, every beat launches a crest
     const bt = beats[current], jumpAt = TRACKS[current].jumpAt;
     if (bt && playing && jumpAt != null) {
@@ -1041,8 +1229,15 @@
           p = 0.27 + 0.73 * Math.min(1, Math.max(0, (p - 0.08) * 1.45));
           ink += k * p;
         }
+        if (sceneOn) {
+          ink += k * (dither(c, r) - 0.5) / RAMP.length;
+          // the sky's symbols gently change: a slow ripple lightens some a step or two and back
+          // (only the dense sky -- not the equations)
+          const wv = (shA[c] * cB + shAc[c] * sB) * (shC[c] * cD + shCc[c] * sD);
+          if (wv > 0) ink -= k * (1 - pl) * SCENE_RIPPLE * wv;
+        }
         const sh = k > 0.8 && !sheetOn ? shapes[idx] : 0;
-        s += sh ? SHAPES[sh - 1] : RAMP[Math.min(RAMP.length - 1, Math.floor(ink * RAMP.length))];
+        s += sh ? SHAPES[sh - 1] : (sceneOn ? SCENE_RAMP : RAMP)[Math.min(RAMP.length - 1, Math.floor(ink * RAMP.length))];
       }
       tg.fillText(s, 0, r * ch);
     }
